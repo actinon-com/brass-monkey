@@ -1,0 +1,247 @@
+# File transfer into and out of Act — change design
+
+Status: **DRAFT for Matt's review** · 1 Dec 2026 · Fixes [actinon-com/brass-monkey#93](https://github.com/actinon-com/brass-monkey/issues/93)
+
+Covers both servers at once: **brass-monkey** (local, runs on the user's machine) and
+**snow-monkey** (the cloud "Act" connector, which runs brass-monkey's code on Cloud Run).
+
+---
+
+## 1. The problem in one paragraph
+
+To put a file into Odoo, an agent today must write the entire file, encoded as text (base64),
+into the `datas` field of a `create_record` call. That works for a few KB and fails for an
+ordinary PDF. When it fails it fails **silently**: Odoo has been left holding a 0-byte file, and
+a 111-byte junk file made from a file reference the server misread as content. Nothing checks
+what Odoo stored. Downloads have the mirror problem on snow-monkey, which refuses anything over
+about 75 KB.
+
+## 2. The constraint that shapes everything
+
+The two servers sit in different places relative to the file.
+
+| | brass-monkey (local) | snow-monkey (cloud) |
+|---|---|---|
+| Where it runs | Same machine as the agent and the file | Google Cloud Run, Singapore |
+| Can it open `/home/mcm/report.pdf`? | **Yes** | **No** — it cannot see anyone's disk |
+| How bytes can reach it | Read the file directly | Only through the network: a tool call, or an HTTP upload |
+| Clients | Claude Code, Claude Desktop | claude.ai, Claude Desktop, Claude Code, Cowork |
+
+So "upload" cannot be the same *mechanism* in both. The design makes it the same **tool, same
+checks and same result**, with only the way the bytes arrive differing — the same split the
+repos already use for `download_file` (upstream writes to disk; snow-monkey's adapter in
+`src/mcp/download-inline.ts` returns inline).
+
+## 3. The design: one core, three ways in
+
+```
+                    ┌──────────────── way in (differs by host) ────────────────┐
+  local path  ──►   │ brass-monkey: server reads the file from disk            │
+  staged upload ─►  │ snow-monkey: client PUTs the file to a one-time URL      │──► bytes
+  inline text ──►   │ both: base64 in the call, small files only (≤ 50 KB)     │
+                    └──────────────────────────────────────────────────────────┘
+                                                │
+                                                ▼
+             ┌──────────── shared core, in brass-monkey (one copy) ────────────┐
+             │ attachFile(): create ir.attachment → read back → compare size    │
+             │ and checksum → delete and raise if wrong → optional chatter post  │
+             │ → audit log with justification                                    │
+             └──────────────────────────────────────────────────────────────────┘
+```
+
+### 3.1 Shared core — `src/services/file-transfer.ts` (brass-monkey)
+
+One function both servers call, so the checks cannot drift apart:
+
+1. Create the `ir.attachment` with `name`, `mimetype`, `res_model`, `res_id`, `datas`.
+2. **Read back `file_size` and `checksum`.** Odoo stores a SHA-1 checksum of every attachment.
+   Compare both with the bytes sent. **Images are the exception:** Odoo shrinks images over
+   1920 px on save (`base.image_autoresize_max_px`), so their size legitimately changes. Either
+   send `image_no_postprocess` in the context, or report a changed image as "resized by Odoo"
+   rather than a failure — to be settled against Act's Odoo version during build. Zero bytes
+   stored is always a failure.
+3. **On mismatch: delete the attachment and raise an error** naming expected and stored sizes.
+   This is what closes the silent-failure hole.
+4. If `post_message` is given, post it on the record's chatter with the file attached
+   (`message_post` with `attachment_ids`). This is the "distribute from the chatter" case in #93.
+5. Audit: `ir.logging` + chatter note carrying the justification, as every write does today.
+6. Return `{attachment_id, name, size_bytes, checksum, res_model, res_id, message_id?}` —
+   proof of what landed, not a bare ID.
+
+### 3.2 One tool, `upload_file`, in both servers
+
+Same name and same core parameters everywhere:
+
+| Parameter | Meaning |
+|---|---|
+| `res_model`, `res_id` | The record to attach to (e.g. `project.task`, 4211) |
+| `name` | File name as it should appear in Odoo (defaults to the source file's name) |
+| `mimetype` | Optional; detected from the name when absent |
+| `post_message` | Optional chatter message to send with the file attached |
+| `justification` | Required, as for every write |
+| **one source** | `source_path` · staged (`sha256` + `size`, then `requestState`) · `content_base64` — see 3.3 |
+
+Each server advertises only the sources it can honour, so an agent is never offered a route that
+cannot work.
+
+### 3.3 The three sources
+
+| Source | brass-monkey | snow-monkey | Size |
+|---|---|---|---|
+| `source_path` — absolute path on the server's machine | **Yes** (primary) | Not offered | up to 25 MB |
+| staged — metadata first, bytes by HTTPS PUT, then `requestState` | Not needed | **Yes** (primary) | up to 25 MB |
+| `content_base64` — file written into the call | Yes | Yes | ≤ 50 KB, enforced |
+
+**Staged upload (snow-monkey) — built to Anthropic's file-transfer shape.** Anthropic has a
+beta file-transfer extension for connectors (`io.modelcontextprotocol/files`, section 7). We
+build the staged upload in **that extension's shape**, so the same server code serves two
+callers:
+
+| Step | Agent-driven (works now) | Client-driven (extension, later) |
+|---|---|---|
+| 1. Metadata | Agent calls `upload_file` with `name`, `size`, `sha256`, no bytes | Claude does the same automatically |
+| 2. Server answers | `upload_required`: a one-time PUT URL + `requestState` | Same |
+| 3. Bytes | Agent runs `curl -T report.pdf '<url>'` | Claude sends the file itself |
+| 4. Finish | Agent repeats the call with `requestState` | Claude repeats the call |
+
+On step 4 snow-monkey fetches the staged bytes, checks size and SHA-256 against step 1, and
+hands them to the shared core. `requestState` is signed and bound to the user, the file and 15
+minutes, so it needs no database record. The staged copy is claimed (deleted) **before** the
+attachment is created, so a retried step 4 cannot attach the file twice. A bucket rule deletes
+anything left after 24 h.
+
+**The PUT URL is on a host Actinon owns** — e.g. `uploads.act-mcp.services.actinon.com` — not
+a raw `storage.googleapis.com` signed URL. Two reasons: Anthropic refuses "shared CDN hosts"
+for its file transfer, and allowing `storage.googleapis.com` in the claude.ai sandbox would open
+every GCS bucket in the world to it. Two ways to build it:
+
+| Option | How | Trade-off |
+|---|---|---|
+| A. Route on snow-monkey | `PUT /uploads/<id>` streams into a private bucket | Simple; bytes pass through Cloud Run (32 MiB request limit fits a 25 MB cap) |
+| B. Load balancer in front of the bucket | Signed URL on our own domain | Bytes never touch Cloud Run; a load balancer costs about US$18/month |
+
+Proposed: **A**, as cheapest and enough for 25 MB.
+
+**Who can do step 3 today:** an agent with a shell and open network. That means Claude Code, and
+claude.ai's sandbox only if the admin allows the upload host (section 7). The client-driven
+column needs a directory listing (section 6, question 1).
+
+### 3.4 Silent-failure guard on the existing tools
+
+`create_record` and `write_record` keep accepting base64 in binary fields (small images work
+today and must keep working), but:
+
+1. **Refuse** a binary value that is empty, starts `sha256:` or `file://`, or is not strict
+   base64 (base64 alphabet only, length a multiple of 4, padding only at the end). The error
+   points to `upload_file`. No "looks like a path" test: every JPEG's base64 begins `/9j/`, so a
+   leading `/` proves nothing.
+2. **Refuse** base64 over 50 KB in a binary field, pointing to `upload_file`.
+3. After a write to `ir.attachment.datas`, **read back `file_size`** and raise on mismatch.
+
+This lives in the orchestrator's `resolveFieldValues`, which both servers already use.
+
+### 3.5 Downloads — same mechanism, reversed (proposed as phase 3)
+
+snow-monkey's 75 KB ceiling has the same cause. The staging bucket gives a fix for free:
+`download_file` on snow-monkey returns a signed GET URL (15 min) for files over the inline limit,
+instead of refusing. brass-monkey's local `download_file` already handles any size and is
+unchanged apart from a size/checksum check after writing.
+
+## 4. Tool-chain cross-check — everything that has to change
+
+### 4.1 brass-monkey
+
+| # | File / place | Change |
+|---|---|---|
+| 1 | `src/services/file-transfer.ts` | **New.** Shared core (3.1) and binary-value guard (3.4) |
+| 2 | `src/tools/upload_file.ts` | **New.** Zod schema, `source_path` + `content_base64` sources, path safeguard (section 6, question 4) |
+| 3 | `src/tools/schemas.ts` | `UPLOAD_FILE_SCHEMA` (static schema used for MCP discovery) |
+| 4 | `src/mcp-server.ts` | Register `upload_file`; description names when to use it |
+| 5 | `src/index.ts` | Export `upload_file`, the core, **and `tools/schemas.ts`** — snow-monkey deep-imports schemas today (`dev/BRASS-MONKEY.md` upstream item 1) |
+| 6 | `src/services/odoo-orchestrator.ts` | Call the binary guard in `resolveFieldValues` |
+| 7 | `src/tools/create_record.ts`, `write_record.ts` | Read-back check after an `ir.attachment.datas` write |
+| 8 | `src/services/audit-service.ts` | `postChatterMessage` gains optional `attachment_ids` |
+| 9 | `tests/upload-file.test.ts` | **New.** Path, inline, size cap, mismatch → delete + raise, chatter post |
+| 10 | `tests/crud-tools.test.ts`, `write_record_orchestration.test.ts` | Guard cases: empty, junk, `sha256:` ref, oversize |
+| 11 | `skills/odoo-documents/SKILL.md` | "How to attach a file" section pointing at `upload_file` |
+| 12 | `skills/odoo-data-ops/SKILL.md` | Add `upload_file` row to the tool table (line 114) |
+| 13 | `README.md` | Tools table (line 214) |
+| 14 | `CLAUDE.md`, `GEMINI.md` | Mention the file-transfer core under Architecture |
+| 15 | Version sync | `npm run sync-version` (package.json → manifest.json, plugin.json, gemini-extension.json, server default). Minor bump: **2.3.0** |
+| 16 | `dist/` | Rebuild and commit — every route runs `dist/` |
+| 17 | `manifest.json` (Desktop `.mcpb`) | No edit: `tools_generated: true`. Rebuilt by `release.yml` on tag |
+| 18 | Release | Tag `v2.3.0` after merge; GitHub Release triggers snow-monkey's `deps-refresh` |
+
+### 4.2 snow-monkey
+
+| # | File / place | Change |
+|---|---|---|
+| 1 | `package.json` | Pin bump to v2.3.0 — arrives as the automated `deps/brass-monkey-v2.3.0` PR |
+| 2 | `src/mcp/upload-staged.ts` | **New.** The staged source of `upload_file` (`upload_required` → `requestState`). Calls brass-monkey's **core directly, never upstream's `upload_file` handler**, whose `source_path` would let a model attach the container's own files (e.g. `/proc/self/environ`) to an Odoo record |
+| 3 | `src/mcp/registry.ts` | Register `upload_file` with `access: 'write'` (policy engine and `odoo:write` scope then gate it); drop the schemas deep-import once upstream exports it; fix the stale doc comment that still lists `download_file` as not exposed |
+| 3a | `src/app.ts` | `PUT /uploads/<id>` route (option A), outside the 4 MB JSON parser |
+| 4 | `src/mcp/download-inline.ts` | Phase 3: signed GET URL above the inline limit |
+| 5 | `src/mcp/transport.ts` | Phase 4 only: advertise `io.modelcontextprotocol/files` and the `x-mcp-file` schema marker; needs MCP revision 2026-07-28 support in the SDK |
+| 6 | Infrastructure (`tools/setup-cicd.sh` or a new script) | Private GCS bucket, 24 h lifecycle delete, `uploads.` subdomain mapped to the service |
+| 7 | `tests/transport.test.ts` | Registry assertions for `upload_file` and its access level. No test compares upstream's tool list with `toolRegistry`, so the pin bump will not fail — and will not expose the tool either; registration is a deliberate step |
+| 8 | `tests/` | New tests: `source_path` refused; expired, tampered or another user's `requestState` refused; size/hash mismatch; retried call 2 attaches once |
+| 9 | `dev/DESIGN.md` | New subsection under §5.1 (MCP resource server); §10 cost line for the bucket; §13 security note |
+| 10 | `dev/DECISIONS.md` | Entry recording this design and the 75 KB download change |
+| 11 | `dev/BRASS-MONKEY.md` | Seams table gains the upload row; upstream item 1 marked done |
+| 12 | `/admin/audit` | Upload events visible (they flow through the same audit path) |
+| 13 | Deploy | `dev` → `main` PR, Matt merges, deploy workflow runs |
+
+### 4.3 Release reach (per the four routes)
+
+| Route | What gets the change |
+|---|---|
+| Claude Code plugin | `claude plugin marketplace update odoo-actinon` + `claude plugin update brass-monkey@odoo-actinon`; restart sessions |
+| claude.ai "Act" connector | snow-monkey deploy (4.2 #13) |
+| Claude Desktop `.mcpb` | `release.yml` on the `v2.3.0` tag |
+| Gemini CLI | Not in use; no action |
+
+## 5. Phasing
+
+| Phase | Repo | Delivers | Can ship alone? |
+|---|---|---|---|
+| 1 | brass-monkey 2.3.0 | Shared core, `upload_file` (path + inline), silent-failure guard, skills | **Yes** — fixes Claude Code / Desktop immediately; snow-monkey gets the guard via the pin |
+| 2 | snow-monkey | Bucket, `begin_upload`, staged `upload_file` | After phase 1 is released |
+| 3 | snow-monkey | Large downloads by signed URL | Independent of phase 2's tools, needs its bucket |
+| 4 | snow-monkey | Claude sends files itself (extension) | Only with a directory listing and approved storage host |
+
+## 6. Open questions
+
+1. **Directory listing.** Phase 4 depends on it. See section 7.
+2. **Size cap.** 25 MB proposed. XML-RPC carries the file to Odoo as base64 in one request, so
+   very large files are slow. Raise later if needed.
+3. **Who may upload.** Proposed: anyone holding `odoo:write`, with Odoo's own record rules
+   deciding whether they can attach to that record. A group deny list can withhold it.
+4. **Local path safeguard.** On brass-monkey, `source_path` can attach any file on the machine,
+   `~/.ssh` included, to a record other people can read. Options: a deny-list of sensitive
+   folders (`~/.ssh`, `~/.gnupg`, `~/.config`, dot-folders); or mark the tool
+   `requiresUserInteraction`, so Claude Code asks a person every time. Proposed: the deny-list,
+   since a prompt on every upload defeats unattended workflows.
+
+## 7. Client capabilities (checked 1 Dec 2026)
+
+Sources: <https://claude.com/docs/connectors/building/files.md>,
+<https://support.claude.com/en/articles/12111783-create-and-edit-files-with-claude>,
+<https://code.claude.com/docs/en/mcp.md>.
+
+1. **Anthropic's file transfer is beta and directory-only.** Claude sends files only to
+   connectors added from the Connectors Directory. For a connector added by URL — snow-monkey
+   today — "Claude sends it no files … Your server receives no error." That explains #93's
+   observation 3: the file reference arrived as plain text.
+2. **Its shape:** an `x-mcp-file` marker on the tool argument; call 1 carries metadata;
+   the server answers `resultType: "upload_required"` with a PUT URL and `requestState`; Claude
+   PUTs the bytes and repeats the call. Storage hosts must be approved by Anthropic
+   (mcp-review@anthropic.com). Needs MCP revision 2026-07-28. "Expect breaking changes."
+3. **No `sha256:<hash>:<path>` syntax is documented** for custom connectors.
+4. **Tool results:** about 150,000 characters on claude.ai and Desktop; 25,000 tokens by
+   default in Claude Code. That is why inline transfer stays capped at 50 KB.
+5. **claude.ai sandbox network:** Team and Enterprise plans have it off by default; an owner can
+   allow listed domains. Agent-driven upload from claude.ai needs our own upload host
+   (`uploads.act-mcp.services.actinon.com`) allowed — one domain we control, not all of GCS.
+6. **Local stdio servers** are untouched by any of this; brass-monkey reads the path itself.
+7. snow-monkey's `/mcp` request body limit is 4 MB (`express.json({ limit: '4mb' })` in
+   `src/app.ts`). It is irrelevant to staged uploads, which bypass Cloud Run.
