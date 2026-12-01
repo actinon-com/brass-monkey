@@ -8,6 +8,10 @@ export * from './services/execution-guard.js';
 export * from './services/response-pruner.js';
 export * from './services/metadata-cache.js';
 export * from './services/metadata-resolver.js';
+export * from './services/file-transfer.js';
+// Static JSON schemas for MCP discovery. Exported so hosts such as snow-monkey
+// need not deep-import dist/tools/schemas.js.
+export * from './tools/schemas.js';
 // Tools
 export * from './tools/setup_instance.js';
 export * from './tools/list_instances.js';
@@ -28,6 +32,7 @@ export * from './tools/execute_method.js';
 export * from './tools/list_reports.js';
 export * from './tools/download_report.js';
 export * from './tools/download_file.js';
+export * from './tools/upload_file.js';
 export * from './tools/get_info.js';
 export * from './tools/get_environment.js';
 export * from './tools/trace_ui_path.js';

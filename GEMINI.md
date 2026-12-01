@@ -41,7 +41,7 @@ Brass-Monkey replaces **Brass-Compass**, a prototype Python MCP server, with a m
 Aligning with the Gemini CLI extension model:
 - `src/tools/`: Implementation of Odoo-bridge tools (RPC wrappers, metadata discovery).
 - `src/skills/`: Domain-specific instructions and resource definitions.
-- `src/services/`: Core logic for Odoo connectivity and authentication.
+- `src/services/`: Core logic for Odoo connectivity and authentication. `file-transfer.ts` is the shared attach-and-verify core for file uploads (see `docs/file-transfer-design.md`).
 - `src/schemas/`: Zod schemas for Odoo models and tool parameters.
 - `docs/`: Technical documentation and implementation guides.
 

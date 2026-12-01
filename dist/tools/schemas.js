@@ -281,6 +281,23 @@ export const DOWNLOAD_FILE_SCHEMA = {
     },
     required: ["res_id", "destination_path", "justification"],
 };
+export const UPLOAD_FILE_SCHEMA = {
+    type: "object",
+    properties: {
+        res_model: { type: "string", description: "Technical model of the record to attach the file to (e.g. 'project.task')." },
+        res_id: { type: "number", description: "Database ID of the record to attach the file to." },
+        source_path: { type: "string", description: "Absolute path of a local file to upload, up to 50 MB. The server reads it; do not encode it yourself. Hidden folders in the home directory (~/.ssh, ~/.config, ...) and /proc, /sys, /dev, /etc are refused." },
+        content_base64: { type: "string", description: "Small files only (up to 50 KB): the file as base64. Prefer source_path." },
+        name: { type: "string", description: "File name as it should appear in Odoo. Defaults to the source file name; required with content_base64." },
+        mimetype: { type: "string", description: "MIME type. Odoo detects it from the name and content when omitted." },
+        post_message: { type: "string", description: "Optional chatter message posted with the file attached." },
+        post_as: { type: "string", enum: ["note", "message"], description: "'note' (default) is internal. 'message' notifies the record's followers, which may include customers." },
+        justification: { type: "string", description: "Business justification for attaching this file." },
+        with_company: { type: "number", description: "Company ID to act for, like Odoo's with_company(). Without it, the first of your companies is used." },
+        instance_alias: { type: "string", description: "Optional alias to use an instance other than the active one." },
+    },
+    required: ["res_model", "res_id", "justification"],
+};
 export const GET_INFO_SCHEMA = {
     type: "object",
     properties: {},

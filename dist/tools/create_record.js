@@ -2,6 +2,7 @@ import { z } from 'zod';
 import { OdooOrchestrator } from '../services/odoo-orchestrator.js';
 import { withCompanyParam, scopeClient, companyDependentNote } from '../services/company-scope.js';
 import { getModelMetadata } from '../services/metadata-resolver.js';
+import { verifyAttachmentDatas } from '../services/file-transfer.js';
 /**
  * Zod schema for create_record tool input.
  * Includes pre-processing to handle JSON-serialized values.
@@ -49,6 +50,16 @@ export async function createRecord(manager, input) {
     // Resolve natural language values (names to IDs, objects to command tuples)
     const resolvedValues = await orchestrator.resolveFieldValues(model, values);
     const { id: recordId, languagesWritten, skipped } = await orchestrator.applyBroadcastWrite(model, null, resolvedValues, transFieldNames);
+    // An attachment must hold what was sent; a 0-byte or junk file once passed as success (issue #93)
+    if (model === 'ir.attachment' && typeof resolvedValues.datas === 'string') {
+        try {
+            await verifyAttachmentDatas(client, recordId, resolvedValues.datas);
+        }
+        catch (error) {
+            await client.executeKw('ir.attachment', 'unlink', [[recordId]]).catch(() => undefined);
+            throw new Error(`${error.message} The attachment was deleted.`);
+        }
+    }
     // Log locally for agent history
     await audit.logLocalAction('create', model, recordId, resolvedValues, justification);
     // Log to global system logs

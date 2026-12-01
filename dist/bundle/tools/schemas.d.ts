@@ -715,6 +715,57 @@ export declare const DOWNLOAD_FILE_SCHEMA: {
     };
     required: string[];
 };
+export declare const UPLOAD_FILE_SCHEMA: {
+    type: string;
+    properties: {
+        res_model: {
+            type: string;
+            description: string;
+        };
+        res_id: {
+            type: string;
+            description: string;
+        };
+        source_path: {
+            type: string;
+            description: string;
+        };
+        content_base64: {
+            type: string;
+            description: string;
+        };
+        name: {
+            type: string;
+            description: string;
+        };
+        mimetype: {
+            type: string;
+            description: string;
+        };
+        post_message: {
+            type: string;
+            description: string;
+        };
+        post_as: {
+            type: string;
+            enum: string[];
+            description: string;
+        };
+        justification: {
+            type: string;
+            description: string;
+        };
+        with_company: {
+            type: string;
+            description: string;
+        };
+        instance_alias: {
+            type: string;
+            description: string;
+        };
+    };
+    required: string[];
+};
 export declare const GET_INFO_SCHEMA: {
     type: string;
     properties: {};

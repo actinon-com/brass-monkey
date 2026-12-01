@@ -20,7 +20,7 @@ import { fileURLToPath } from 'url';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 // Read package.json for metadata
-let version = "2.2.0";
+let version = "2.3.0";
 try {
   // Try both possible locations (source vs bundled)
   const pkgPaths = [
@@ -199,6 +199,12 @@ const toolRegistry: Record<string, {
     handler: tools.downloadFile,
     schema: schemas.DOWNLOAD_FILE_SCHEMA,
     description: "Download any file or attachment from an Odoo database to the local workspace.",
+    deps: 'manager'
+  },
+  upload_file: {
+    handler: tools.uploadFile,
+    schema: schemas.UPLOAD_FILE_SCHEMA,
+    description: "Attach a file to an Odoo record (e.g. a PDF on a project task), optionally posting it to the chatter. Give source_path and the server reads the file — never encode a file into create_record. Up to 50 MB. Odoo's stored copy is checked against what was sent; a mismatch is deleted and reported.",
     deps: 'manager'
   },
   get_info: {

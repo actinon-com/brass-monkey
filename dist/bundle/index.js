@@ -30309,6 +30309,23 @@ const DOWNLOAD_FILE_SCHEMA = {
     },
     required: ["res_id", "destination_path", "justification"],
 };
+const UPLOAD_FILE_SCHEMA = {
+    type: "object",
+    properties: {
+        res_model: { type: "string", description: "Technical model of the record to attach the file to (e.g. 'project.task')." },
+        res_id: { type: "number", description: "Database ID of the record to attach the file to." },
+        source_path: { type: "string", description: "Absolute path of a local file to upload, up to 50 MB. The server reads it; do not encode it yourself. Hidden folders in the home directory (~/.ssh, ~/.config, ...) and /proc, /sys, /dev, /etc are refused." },
+        content_base64: { type: "string", description: "Small files only (up to 50 KB): the file as base64. Prefer source_path." },
+        name: { type: "string", description: "File name as it should appear in Odoo. Defaults to the source file name; required with content_base64." },
+        mimetype: { type: "string", description: "MIME type. Odoo detects it from the name and content when omitted." },
+        post_message: { type: "string", description: "Optional chatter message posted with the file attached." },
+        post_as: { type: "string", enum: ["note", "message"], description: "'note' (default) is internal. 'message' notifies the record's followers, which may include customers." },
+        justification: { type: "string", description: "Business justification for attaching this file." },
+        with_company: { type: "number", description: "Company ID to act for, like Odoo's with_company(). Without it, the first of your companies is used." },
+        instance_alias: { type: "string", description: "Optional alias to use an instance other than the active one." },
+    },
+    required: ["res_model", "res_id", "justification"],
+};
 const GET_INFO_SCHEMA = {
     type: "object",
     properties: {},
@@ -30328,6 +30345,166 @@ const ACTIVATE_SKILL_SCHEMA = {
     },
     required: ["skill_name"],
 };
+
+;// CONCATENATED MODULE: ./src/services/file-transfer.ts
+
+/**
+ * Shared file-transfer core (docs/file-transfer-design.md §3.1, issue #93).
+ *
+ * Every route that puts a file into Odoo ends here, whatever brought the bytes:
+ * a local path (brass-monkey's upload_file), a staged upload (snow-monkey), or
+ * inline base64. One copy of the checks, so the hosts cannot drift apart.
+ *
+ * The point of it is that a failed upload can no longer look like a success:
+ * Odoo is asked what it actually stored, and anything other than the bytes
+ * sent is deleted and reported.
+ */
+/** Largest file put into Odoo as an attachment. Act accepted 60 MB and refused 80 MB (2 Dec 2026). */
+const TIER1_MAX_BYTES = 50 * 1024 * 1024;
+/** Largest file accepted as base64 written into a tool call. Beyond this a model cannot reliably carry it. */
+const INLINE_MAX_BYTES = 50 * 1024;
+const STRICT_BASE64 = /^[A-Za-z0-9+/]*={0,2}$/;
+const REFERENCE_PREFIXES = ['sha256:', 'file://', 'data:'];
+/**
+ * Decodes base64 strictly, refusing what Node's lenient decoder would quietly
+ * turn into junk bytes: file references, data URLs, stray characters and bad
+ * lengths. Whitespace (line wrapping) is tolerated.
+ */
+function decodeStrictBase64(value, label) {
+    const trimmed = value.trim();
+    const prefix = REFERENCE_PREFIXES.find((p) => trimmed.toLowerCase().startsWith(p));
+    if (prefix) {
+        throw new Error(`${label} is a '${prefix}' reference, not file content. Odoo would store the reference text as the file. ` +
+            `Use the upload_file tool to attach a file.`);
+    }
+    const compact = trimmed.replace(/\s+/g, '');
+    if (compact.length === 0) {
+        throw new Error(`${label} is empty. To clear a file field write false; to attach a file use upload_file.`);
+    }
+    if (compact.length % 4 !== 0 || !STRICT_BASE64.test(compact)) {
+        throw new Error(`${label} is not valid base64 (expected only A–Z, a–z, 0–9, '+', '/', '=' padding, length a multiple of 4). ` +
+            `Use the upload_file tool to attach a file.`);
+    }
+    return Buffer.from(compact, 'base64');
+}
+/**
+ * Validates a value about to be written to a binary field by create_record or
+ * write_record. `false`/`null` clear the field and are allowed.
+ *
+ * Only ir.attachment.datas is capped at INLINE_MAX_BYTES, because upload_file is
+ * the way in for those. Other binary fields (product images, signatures) have no
+ * other route, so they are checked for validity but not capped.
+ */
+function validateBinaryValue(model, field, value) {
+    if (value === false || value === null || value === undefined)
+        return;
+    // ir.attachment.raw is the bytes view of datas, not base64; leave it to Odoo.
+    if (model === 'ir.attachment' && field === 'raw')
+        return;
+    const label = `${model}.${field}`;
+    if (typeof value !== 'string') {
+        throw new Error(`${label} must be base64 text (or false to clear), not ${typeof value}.`);
+    }
+    const bytes = decodeStrictBase64(value, label);
+    if (model === 'ir.attachment' && field === 'datas' && bytes.length > INLINE_MAX_BYTES) {
+        throw new Error(`${label} carries ${formatBytes(bytes.length)} inline, over the ${formatBytes(INLINE_MAX_BYTES)} limit for content ` +
+            `written into a tool call. Use the upload_file tool, which reads the file itself.`);
+    }
+}
+/**
+ * Reads back an attachment's stored size and checks it against the base64 that
+ * was written. Throws on a mismatch; the caller decides whether to delete.
+ */
+async function verifyAttachmentDatas(client, id, base64) {
+    const expected = Buffer.from(base64.replace(/\s+/g, ''), 'base64').length;
+    const [rec] = await client.executeKw('ir.attachment', 'read', [[id], ['file_size']]);
+    const stored = rec?.file_size ?? 0;
+    if (stored !== expected) {
+        throw new Error(`ir.attachment ${id} stored ${stored} bytes but ${expected} were sent. The file did not arrive intact.`);
+    }
+}
+/**
+ * Creates an ir.attachment from bytes and proves it landed intact.
+ *
+ * 1. Create, with image post-processing off so Odoo stores exactly these bytes
+ *    (it otherwise shrinks large images, which would fail the check below).
+ * 2. Read back file_size and checksum (Odoo's SHA-1) and compare.
+ * 3. On mismatch, delete the attachment and throw.
+ * 4. Optionally post it to the record's chatter.
+ * 5. Audit: ir.logging, a chatter note and the local trail, as every write does.
+ */
+async function attachFile(client, audit, input) {
+    const { bytes, name, res_model, res_id, justification, mimetype, post_message, post_as = 'note' } = input;
+    if (bytes.length === 0) {
+        throw new Error(`'${name}' is empty (0 bytes). Nothing was attached.`);
+    }
+    if (bytes.length > TIER1_MAX_BYTES) {
+        throw new Error(`'${name}' is ${formatBytes(bytes.length)}, over the ${formatBytes(TIER1_MAX_BYTES)} limit for an Odoo attachment ` +
+            `(Act refuses larger requests). Files this size go through the Act connector, which stores them in Google Drive ` +
+            `and links them to the record.`);
+    }
+    const sha1 = (0,external_crypto_namespaceObject.createHash)('sha1').update(bytes).digest('hex');
+    const values = {
+        name,
+        datas: bytes.toString('base64'),
+        res_model,
+        res_id,
+    };
+    if (mimetype)
+        values.mimetype = mimetype;
+    let id = await client.executeKw('ir.attachment', 'create', [values], {
+        context: { image_no_postprocess: true },
+    });
+    if (Array.isArray(id))
+        id = id[0];
+    const [stored] = await client.executeKw('ir.attachment', 'read', [[id], ['file_size', 'checksum', 'mimetype']]);
+    const storedSize = stored?.file_size ?? 0;
+    const storedChecksum = stored?.checksum ?? null;
+    if (storedSize !== bytes.length || storedChecksum !== sha1) {
+        await client.executeKw('ir.attachment', 'unlink', [[id]]).catch(() => undefined);
+        throw new Error(`Upload of '${name}' did not arrive intact: sent ${bytes.length} bytes (SHA-1 ${sha1}), Odoo stored ` +
+            `${storedSize} bytes (SHA-1 ${storedChecksum}). The faulty attachment ${id} was deleted.`);
+    }
+    const result = {
+        attachment_id: id,
+        name,
+        mimetype: stored?.mimetype ?? mimetype ?? null,
+        size_bytes: storedSize,
+        checksum: sha1,
+        res_model,
+        res_id,
+    };
+    if (post_message) {
+        try {
+            const messageId = await client.executeKw(res_model, 'message_post', [res_id], {
+                body: post_message,
+                attachment_ids: [id],
+                message_type: 'comment',
+                subtype_xmlid: post_as === 'message' ? 'mail.mt_comment' : 'mail.mt_note',
+            });
+            result.message_id = Array.isArray(messageId) ? messageId[0] : messageId;
+        }
+        catch (error) {
+            // The file is attached either way; say plainly that the post did not happen.
+            result.message_error =
+                `The file was attached, but posting it to the chatter failed: ${error?.message ?? error}`;
+        }
+    }
+    await audit.logLocalAction('create', 'ir.attachment', id, { name, size_bytes: storedSize, sha1, res_model, res_id }, justification);
+    await audit.logSystemEvent(`Uploaded '${name}' (${storedSize} bytes) to ${res_model}(${res_id}) as ir.attachment ${id}: ${justification}`);
+    await audit.postChatterMessage(res_model, res_id, `<p>Attached file <strong>${escapeHtml(name)}</strong> (${formatBytes(storedSize)}) with justification: ${escapeHtml(justification)}</p>`);
+    return result;
+}
+function formatBytes(n) {
+    if (n >= 1024 * 1024)
+        return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+    if (n >= 1024)
+        return `${Math.round(n / 1024)} KB`;
+    return `${n} bytes`;
+}
+function escapeHtml(s) {
+    return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+}
 
 ;// CONCATENATED MODULE: ./src/tools/setup_instance.ts
 
@@ -31008,6 +31185,7 @@ async function getView(manager, input) {
 }
 
 ;// CONCATENATED MODULE: ./src/services/odoo-orchestrator.ts
+
 /**
  * Orchestrator service to handle complex Odoo business logic server-side.
  * Replicates the "Forgiving Format" and "Middleware Manager" philosophy of brass-compass.
@@ -31208,6 +31386,10 @@ class OdooOrchestrator {
             const field = fieldMap[fname];
             if (!field)
                 continue;
+            // 0. Binary content must be real base64, never a file reference (issue #93)
+            if (field.ttype === 'binary') {
+                validateBinaryValue(model, fname, val);
+            }
             // 1. Many2one Name Resolution
             if (field.ttype === 'many2one' && typeof val === 'string') {
                 const matches = await this.client.executeKw(field.relation, 'name_search', [], { name: val, limit: 2 });
@@ -32061,6 +32243,7 @@ async function getRecords(manager, input) {
 
 
 
+
 /**
  * Zod schema for create_record tool input.
  * Includes pre-processing to handle JSON-serialized values.
@@ -32108,6 +32291,16 @@ async function createRecord(manager, input) {
     // Resolve natural language values (names to IDs, objects to command tuples)
     const resolvedValues = await orchestrator.resolveFieldValues(model, values);
     const { id: recordId, languagesWritten, skipped } = await orchestrator.applyBroadcastWrite(model, null, resolvedValues, transFieldNames);
+    // An attachment must hold what was sent; a 0-byte or junk file once passed as success (issue #93)
+    if (model === 'ir.attachment' && typeof resolvedValues.datas === 'string') {
+        try {
+            await verifyAttachmentDatas(client, recordId, resolvedValues.datas);
+        }
+        catch (error) {
+            await client.executeKw('ir.attachment', 'unlink', [[recordId]]).catch(() => undefined);
+            throw new Error(`${error.message} The attachment was deleted.`);
+        }
+    }
     // Log locally for agent history
     await audit.logLocalAction('create', model, recordId, resolvedValues, justification);
     // Log to global system logs
@@ -32133,6 +32326,7 @@ async function createRecord(manager, input) {
 }
 
 ;// CONCATENATED MODULE: ./src/tools/write_record.ts
+
 
 
 
@@ -32206,6 +32400,11 @@ async function writeRecord(manager, input) {
     // 4. Execute the orchestrated write
     const { id: resultId, languagesWritten, skipped } = await orchestrator.applyBroadcastWrite(model, id, resolvedValues, transFieldNames);
     const success = !!resultId;
+    // An attachment must hold what was sent (issue #93). The write cannot be undone
+    // here, so report it loudly rather than let a damaged file pass as success.
+    if (success && model === 'ir.attachment' && typeof resolvedValues.datas === 'string') {
+        await verifyAttachmentDatas(client, id, resolvedValues.datas);
+    }
     // 5. Audit and store reversibility context
     if (success) {
         await audit.logLocalAction('write', model, id, { before, after: resolvedValues }, justification);
@@ -33149,6 +33348,117 @@ async function downloadFile(manager, input) {
     return destination_path;
 }
 
+;// CONCATENATED MODULE: ./src/tools/upload_file.ts
+
+
+
+
+
+
+/**
+ * Zod schema for upload_file tool input.
+ */
+const UploadFileSchema = object({
+    res_model: schemas_string().describe('Technical model of the record to attach the file to (e.g. "project.task").'),
+    res_id: coerce_number().describe('Database ID of the record to attach the file to.'),
+    source_path: schemas_string().optional().describe('Absolute path of a local file to upload. The server reads it; do not encode it yourself.'),
+    content_base64: schemas_string().optional().describe(`Small files only (up to ${INLINE_MAX_BYTES / 1024} KB): the file as base64. Prefer source_path.`),
+    name: schemas_string().optional().describe('File name as it should appear in Odoo. Defaults to the source file name; required with content_base64.'),
+    mimetype: schemas_string().optional().describe('MIME type. Odoo detects it from the name and content when omitted.'),
+    post_message: schemas_string().optional().describe('Optional chatter message posted with the file attached.'),
+    post_as: schemas_enum(['note', 'message']).optional().default('note').describe("'note' (default) is internal. 'message' notifies the record's followers, which may include customers."),
+    justification: schemas_string().min(1).describe('Business justification for attaching this file.'),
+    with_company: withCompanyParam,
+    instance_alias: schemas_string().optional().describe('Optional alias of the Odoo instance to use.'),
+});
+/** Home folders that hold secrets or tool configuration (ruling 4, docs/file-transfer-design.md §6). */
+const DENIED_SYSTEM_ROOTS = ['/proc', '/sys', '/dev', '/etc'];
+/**
+ * Refuses paths that must never become an Odoo attachment: any dot-folder
+ * directly under the home directory (~/.ssh, ~/.gnupg, ~/.config, ...) and the
+ * system folders above. Checked on the real path, so a symlink cannot route
+ * around it.
+ */
+function deniedPathReason(realPath, home = (0,external_os_namespaceObject.homedir)()) {
+    for (const root of DENIED_SYSTEM_ROOTS) {
+        if (realPath === root || realPath.startsWith(root + external_path_namespaceObject.sep)) {
+            return `files under ${root} cannot be uploaded`;
+        }
+    }
+    const rel = (0,external_path_namespaceObject.relative)(home, realPath);
+    if (rel && !rel.startsWith('..') && !(0,external_path_namespaceObject.isAbsolute)(rel)) {
+        const first = rel.split(external_path_namespaceObject.sep)[0];
+        if (first.startsWith('.')) {
+            return `files in ~/${first} cannot be uploaded (hidden folders in the home directory hold keys and configuration)`;
+        }
+    }
+    return null;
+}
+async function readLocalFile(sourcePath) {
+    if (!(0,external_path_namespaceObject.isAbsolute)(sourcePath)) {
+        throw new Error(`source_path must be an absolute path: ${sourcePath}`);
+    }
+    let real;
+    try {
+        real = await (0,promises_namespaceObject.realpath)(sourcePath);
+    }
+    catch {
+        throw new Error(`File not found: ${sourcePath}`);
+    }
+    const reason = deniedPathReason(real);
+    if (reason)
+        throw new Error(`Refused: ${reason}.`);
+    const info = await (0,promises_namespaceObject.stat)(real);
+    if (!info.isFile())
+        throw new Error(`Not a regular file: ${sourcePath}`);
+    if (info.size > TIER1_MAX_BYTES) {
+        throw new Error(`'${(0,external_path_namespaceObject.basename)(sourcePath)}' is ${formatBytes(info.size)}, over the ${formatBytes(TIER1_MAX_BYTES)} limit for an Odoo ` +
+            `attachment (Act refuses larger requests). Files this size go through the Act connector, which stores them in ` +
+            `Google Drive and links them to the record.`);
+    }
+    return (0,promises_namespaceObject.readFile)(real);
+}
+/**
+ * Tool to attach a file to an Odoo record, verified end to end.
+ * @param manager The InstanceManager instance.
+ * @param input The UploadFileInput parameters.
+ * @returns What Odoo stored: attachment ID, size, checksum, and the chatter message if posted.
+ */
+async function uploadFile(manager, input) {
+    const parsed = UploadFileSchema.parse(input);
+    const { res_model, res_id, source_path, content_base64, mimetype, post_message, post_as, justification, with_company, instance_alias } = parsed;
+    if ((source_path ? 1 : 0) + (content_base64 ? 1 : 0) !== 1) {
+        throw new Error('Give exactly one of source_path (preferred) or content_base64.');
+    }
+    let bytes;
+    let name = parsed.name;
+    if (source_path) {
+        bytes = await readLocalFile(source_path);
+        name = name || (0,external_path_namespaceObject.basename)(source_path);
+    }
+    else {
+        if (!name)
+            throw new Error('name is required with content_base64.');
+        bytes = decodeStrictBase64(content_base64, 'content_base64');
+        if (bytes.length > INLINE_MAX_BYTES) {
+            throw new Error(`content_base64 carries ${formatBytes(bytes.length)}, over the ${formatBytes(INLINE_MAX_BYTES)} inline limit. ` +
+                `Pass source_path instead and the server will read the file.`);
+        }
+    }
+    const client = await scopeClient(await manager.getClient(instance_alias), with_company);
+    const audit = await manager.getAudit(instance_alias);
+    return attachFile(client, audit, {
+        bytes,
+        name: name,
+        res_model,
+        res_id,
+        justification,
+        mimetype,
+        post_message,
+        post_as,
+    });
+}
+
 ;// CONCATENATED MODULE: external "fs"
 const external_fs_namespaceObject = __WEBPACK_EXTERNAL_createRequire(import.meta.url)("fs");
 var external_fs_default = /*#__PURE__*/__nccwpck_require__.n(external_fs_namespaceObject);
@@ -33511,7 +33821,12 @@ async function getAuditLog(manager, input) {
 
 
 
+
+// Static JSON schemas for MCP discovery. Exported so hosts such as snow-monkey
+// need not deep-import dist/tools/schemas.js.
+
 // Tools
+
 
 
 
@@ -33556,7 +33871,7 @@ async function getAuditLog(manager, input) {
 
 const mcp_server_dirname = external_path_default().dirname((0,external_url_.fileURLToPath)(import.meta.url));
 // Read package.json for metadata
-let mcp_server_version = "2.2.0";
+let mcp_server_version = "2.3.0";
 try {
     // Try both possible locations (source vs bundled)
     const pkgPaths = [
@@ -33710,6 +34025,12 @@ const toolRegistry = {
         handler: downloadFile,
         schema: DOWNLOAD_FILE_SCHEMA,
         description: "Download any file or attachment from an Odoo database to the local workspace.",
+        deps: 'manager'
+    },
+    upload_file: {
+        handler: uploadFile,
+        schema: UPLOAD_FILE_SCHEMA,
+        description: "Attach a file to an Odoo record (e.g. a PDF on a project task), optionally posting it to the chatter. Give source_path and the server reads the file — never encode a file into create_record. Up to 50 MB. Odoo's stored copy is checked against what was sent; a mismatch is deleted and reported.",
         deps: 'manager'
     },
     get_info: {
