@@ -1,6 +1,6 @@
 # File transfer into and out of Act — change design
 
-Status: **DRAFT for Matt's review** · 1 Dec 2026 · Fixes [actinon-com/brass-monkey#93](https://github.com/actinon-com/brass-monkey/issues/93)
+Status: **Approved — rulings recorded in section 6** · 1 Dec 2026 · Tier 1 ceiling pending the Act test (section 3.6) · Fixes [actinon-com/brass-monkey#93](https://github.com/actinon-com/brass-monkey/issues/93)
 
 Covers both servers at once: **brass-monkey** (local, runs on the user's machine) and
 **snow-monkey** (the cloud "Act" connector, which runs brass-monkey's code on Cloud Run).
@@ -88,8 +88,8 @@ cannot work.
 
 | Source | brass-monkey | snow-monkey | Size |
 |---|---|---|---|
-| `source_path` — absolute path on the server's machine | **Yes** (primary) | Not offered | up to 25 MB |
-| staged — metadata first, bytes by HTTPS PUT, then `requestState` | Not needed | **Yes** (primary) | up to 25 MB |
+| `source_path` — absolute path on the server's machine | **Yes** (primary) | Not offered | Tier 1 only (≈ 90 MB); larger files are refused with a pointer to the Act connector |
+| staged — metadata first, bytes by HTTPS PUT, then `requestState` | Not needed | **Yes** (primary) | Any size: tier 1 into Act, tier 2 to Drive (3.6) |
 | `content_base64` — file written into the call | Yes | Yes | ≤ 50 KB, enforced |
 
 **Staged upload (snow-monkey) — built to Anthropic's file-transfer shape.** Anthropic has a
@@ -117,14 +117,15 @@ every GCS bucket in the world to it. Two ways to build it:
 
 | Option | How | Trade-off |
 |---|---|---|
-| A. Route on snow-monkey | `PUT /uploads/<id>` streams into a private bucket | Simple; bytes pass through Cloud Run (32 MiB request limit fits a 25 MB cap) |
+| A. Route on snow-monkey | `PUT /uploads/<id>/<part>` streams each part into a private bucket | Simple; bytes pass through Cloud Run, so files go in parts of ≤ 30 MB (Cloud Run's 32 MiB request limit), joined in the bucket |
 | B. Load balancer in front of the bucket | Signed URL on our own domain | Bytes never touch Cloud Run; a load balancer costs about US$18/month |
 
-Proposed: **A**, as cheapest and enough for 25 MB.
+Decided: **A**, with parts. The `upload_required` answer lists one PUT URL per part, so the agent
+runs one `curl` per part; the client-driven flow (phase 4) does the same automatically.
 
 **Who can do step 3 today:** an agent with a shell and open network. That means Claude Code, and
 claude.ai's sandbox only if the admin allows the upload host (section 7). The client-driven
-column needs a directory listing (section 6, question 1).
+column needs a directory listing (section 6, ruling 1).
 
 ### 3.4 Silent-failure guard on the existing tools
 
@@ -146,6 +147,33 @@ snow-monkey's 75 KB ceiling has the same cause. The staging bucket gives a fix f
 `download_file` on snow-monkey returns a signed GET URL (15 min) for files over the inline limit,
 instead of refusing. brass-monkey's local `download_file` already handles any size and is
 unchanged apart from a size/checksum check after writing.
+
+### 3.6 Large files — two tiers (ruled 1 Dec 2026)
+
+SolidWorks assemblies and project zips often run to hundreds of MB. Odoo takes a file as base64
+text in one request, a third bigger than the file, and refuses requests over 128 MB by default.
+So a file over roughly 90 MB cannot become an ordinary Act attachment, however the bytes reach
+the server.
+
+The agent calls `upload_file` the same way for every size. The server picks the tier:
+
+| Tier | Size | Where the file goes | What Act shows |
+|---|---|---|---|
+| 1 | up to the tested ceiling (≈ 90 MB) | Into Act, as an `ir.attachment` | The file itself, in attachments and chatter |
+| 2 | above it | Shared Drive "Act large files", written by snow-monkey's Google service account | An `ir.attachment` of type `url` on the same record, opening the file in Drive |
+
+Both tiers verify (tier 2 against Drive's `sha256Checksum` and `size`), carry the justification,
+and can post to the chatter. Tier 2 fits the filing rule that Drive is the master for drawings.
+Zip files need nothing special; size alone decides the tier.
+
+**Tier 2 is snow-monkey only.** brass-monkey has no Google credentials; for a file over the tier 1
+ceiling it refuses and names the Act connector, which Claude Code can use to upload any size.
+
+**The tier 1 ceiling is measured, not assumed.** Act runs on Odoo.sh, which may set its own
+limit below Odoo's 128 MB. `working/upload-limit-test.mjs` creates unlinked test attachments of
+rising size, verifies them and deletes them, stopping at the first refusal. The ceiling is set
+a safe margin below the largest size accepted. Odoo.sh also bills storage, so a lower ceiling may
+be chosen deliberately.
 
 ## 4. Tool-chain cross-check — everything that has to change
 
@@ -179,10 +207,12 @@ unchanged apart from a size/checksum check after writing.
 | 1 | `package.json` | Pin bump to v2.3.0 — arrives as the automated `deps/brass-monkey-v2.3.0` PR |
 | 2 | `src/mcp/upload-staged.ts` | **New.** The staged source of `upload_file` (`upload_required` → `requestState`). Calls brass-monkey's **core directly, never upstream's `upload_file` handler**, whose `source_path` would let a model attach the container's own files (e.g. `/proc/self/environ`) to an Odoo record |
 | 3 | `src/mcp/registry.ts` | Register `upload_file` with `access: 'write'` (policy engine and `odoo:write` scope then gate it); drop the schemas deep-import once upstream exports it; fix the stale doc comment that still lists `download_file` as not exposed |
-| 3a | `src/app.ts` | `PUT /uploads/<id>` route (option A), outside the 4 MB JSON parser |
+| 3a | `src/app.ts` | `PUT /uploads/<id>/<part>` route (option A), outside the 4 MB JSON parser, streaming each part to the bucket |
+| 3b | `src/services/drive-store.ts` | **New.** Tier 2: resumable upload from the bucket to the shared Drive, checksum check, link attachment in Act |
+| 3c | Cloud Run service config | Memory raised for tier 1 (base64 of a 90 MB file is held in memory while sent to Odoo) |
 | 4 | `src/mcp/download-inline.ts` | Phase 3: signed GET URL above the inline limit |
 | 5 | `src/mcp/transport.ts` | Phase 4 only: advertise `io.modelcontextprotocol/files` and the `x-mcp-file` schema marker; needs MCP revision 2026-07-28 support in the SDK |
-| 6 | Infrastructure (`tools/setup-cicd.sh` or a new script) | Private GCS bucket, 24 h lifecycle delete, `uploads.` subdomain mapped to the service |
+| 6 | Infrastructure (`tools/setup-cicd.sh` or a new script) | Private GCS bucket, 24 h lifecycle delete, `uploads.` subdomain mapped to the service; shared Drive "Act large files" with the service account as a content manager |
 | 7 | `tests/transport.test.ts` | Registry assertions for `upload_file` and its access level. No test compares upstream's tool list with `toolRegistry`, so the pin bump will not fail — and will not expose the tool either; registration is a deliberate step |
 | 8 | `tests/` | New tests: `source_path` refused; expired, tampered or another user's `requestState` refused; size/hash mismatch; retried call 2 attaches once |
 | 9 | `dev/DESIGN.md` | New subsection under §5.1 (MCP resource server); §10 cost line for the bucket; §13 security note |
@@ -205,22 +235,28 @@ unchanged apart from a size/checksum check after writing.
 | Phase | Repo | Delivers | Can ship alone? |
 |---|---|---|---|
 | 1 | brass-monkey 2.3.0 | Shared core, `upload_file` (path + inline), silent-failure guard, skills | **Yes** — fixes Claude Code / Desktop immediately; snow-monkey gets the guard via the pin |
-| 2 | snow-monkey | Bucket, `begin_upload`, staged `upload_file` | After phase 1 is released |
+| 2 | snow-monkey | Bucket, upload route with parts, staged `upload_file`, tier 1 | After phase 1 is released |
+| 2b | snow-monkey | Tier 2: shared Drive and link attachments | After phase 2 |
 | 3 | snow-monkey | Large downloads by signed URL | Independent of phase 2's tools, needs its bucket |
-| 4 | snow-monkey | Claude sends files itself (extension) | Only with a directory listing and approved storage host |
+| 4 | snow-monkey | Claude sends files itself (extension) | **Deferred** — see ruling 1 |
 
-## 6. Open questions
+## 6. Decisions (ruled by Matt, 1 Dec 2026)
 
-1. **Directory listing.** Phase 4 depends on it. See section 7.
-2. **Size cap.** 25 MB proposed. XML-RPC carries the file to Odoo as base64 in one request, so
-   very large files are slow. Raise later if needed.
-3. **Who may upload.** Proposed: anyone holding `odoo:write`, with Odoo's own record rules
-   deciding whether they can attach to that record. A group deny list can withhold it.
-4. **Local path safeguard.** On brass-monkey, `source_path` can attach any file on the machine,
-   `~/.ssh` included, to a record other people can read. Options: a deny-list of sensitive
-   folders (`~/.ssh`, `~/.gnupg`, `~/.config`, dot-folders); or mark the tool
-   `requiresUserInteraction`, so Claude Code asks a person every time. Proposed: the deny-list,
-   since a prompt on every upload defeats unattended workflows.
+1. **Directory listing — not now.** Phase 4 is deferred until Anthropic's file-transfer feature
+   leaves beta; revisit then. Until then, uploads through Act come from agents that can run
+   commands (Claude Code).
+2. **claude.ai sandbox network — allow our upload host.** The claude.ai admin allows
+   `uploads.act-mcp.services.actinon.com` and nothing else, so chat agents can upload to Act.
+3. **Size — two tiers, no flat cap.** Tier 1 into Act up to the tested ceiling (≈ 90 MB);
+   tier 2 to Google Drive with a link in Act above it (section 3.6). Replaces the 25 MB proposal,
+   which did not cover SolidWorks drawings or large zips.
+4. **Local path safeguard — deny-list.** brass-monkey refuses `source_path` under `~/.ssh`,
+   `~/.gnupg`, `~/.config` and other dot-folders. No per-upload prompt, so unattended
+   workflows keep working.
+
+Default adopted without a separate ruling: anyone holding `odoo:write` may upload, with Odoo's
+own record rules deciding whether they can attach to that record; a group deny list can withhold
+the tool.
 
 ## 7. Client capabilities (checked 1 Dec 2026)
 
