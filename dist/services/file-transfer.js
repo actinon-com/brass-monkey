@@ -26,15 +26,15 @@ export function decodeStrictBase64(value, label) {
     const prefix = REFERENCE_PREFIXES.find((p) => trimmed.toLowerCase().startsWith(p));
     if (prefix) {
         throw new Error(`${label} is a '${prefix}' reference, not file content. Odoo would store the reference text as the file. ` +
-            `Use the upload_file tool to attach a file.`);
+            `Use the upload_file tool if this server offers it; otherwise ask the user to attach the file in Odoo.`);
     }
     const compact = trimmed.replace(/\s+/g, '');
     if (compact.length === 0) {
-        throw new Error(`${label} is empty. To clear a file field write false; to attach a file use upload_file.`);
+        throw new Error(`${label} is empty. To clear a file field write false; to attach a file use upload_file if this server offers it.`);
     }
     if (compact.length % 4 !== 0 || !STRICT_BASE64.test(compact)) {
         throw new Error(`${label} is not valid base64 (expected only A–Z, a–z, 0–9, '+', '/', '=' padding, length a multiple of 4). ` +
-            `Use the upload_file tool to attach a file.`);
+            `Use the upload_file tool if this server offers it; otherwise ask the user to attach the file in Odoo.`);
     }
     return Buffer.from(compact, 'base64');
 }
@@ -59,20 +59,30 @@ export function validateBinaryValue(model, field, value) {
     const bytes = decodeStrictBase64(value, label);
     if (model === 'ir.attachment' && field === 'datas' && bytes.length > INLINE_MAX_BYTES) {
         throw new Error(`${label} carries ${formatBytes(bytes.length)} inline, over the ${formatBytes(INLINE_MAX_BYTES)} limit for content ` +
-            `written into a tool call. Use the upload_file tool, which reads the file itself.`);
+            `written into a tool call. Use the upload_file tool if this server offers it; otherwise ask the user to attach ` +
+            `the file in Odoo.`);
     }
 }
 /**
  * Reads back an attachment's stored size and checks it against the base64 that
- * was written. Throws on a mismatch; the caller decides whether to delete.
+ * was written, for create_record/write_record. Throws when the file did not
+ * arrive intact; the caller decides whether to delete.
+ *
+ * Images are the exception: these tools send no image_no_postprocess context,
+ * so Odoo may legitimately shrink an image over 1920 px, exactly as it does for
+ * an upload through its own UI. A changed size on an image/* attachment is
+ * therefore accepted. Zero bytes stored is always a failure.
  */
 export async function verifyAttachmentDatas(client, id, base64) {
     const expected = Buffer.from(base64.replace(/\s+/g, ''), 'base64').length;
-    const [rec] = await client.executeKw('ir.attachment', 'read', [[id], ['file_size']]);
+    const [rec] = await client.executeKw('ir.attachment', 'read', [[id], ['file_size', 'mimetype']]);
     const stored = rec?.file_size ?? 0;
-    if (stored !== expected) {
-        throw new Error(`ir.attachment ${id} stored ${stored} bytes but ${expected} were sent. The file did not arrive intact.`);
-    }
+    if (stored === expected)
+        return;
+    const resizedImage = stored > 0 && typeof rec?.mimetype === 'string' && rec.mimetype.startsWith('image/');
+    if (resizedImage)
+        return;
+    throw new Error(`ir.attachment ${id} stored ${stored} bytes but ${expected} were sent. The file did not arrive intact.`);
 }
 /**
  * Creates an ir.attachment from bytes and proves it landed intact.
@@ -91,8 +101,8 @@ export async function attachFile(client, audit, input) {
     }
     if (bytes.length > TIER1_MAX_BYTES) {
         throw new Error(`'${name}' is ${formatBytes(bytes.length)}, over the ${formatBytes(TIER1_MAX_BYTES)} limit for an Odoo attachment ` +
-            `(Act refuses larger requests). Files this size go through the Act connector, which stores them in Google Drive ` +
-            `and links them to the record.`);
+            `(Act refuses larger requests). Larger files are not yet supported by these tools: ask the user to attach it in ` +
+            `Odoo, or to share it from Google Drive.`);
     }
     const sha1 = createHash('sha1').update(bytes).digest('hex');
     const values = {

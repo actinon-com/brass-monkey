@@ -7,6 +7,7 @@ import {
   attachFile,
   decodeStrictBase64,
   validateBinaryValue,
+  verifyAttachmentDatas,
   INLINE_MAX_BYTES,
   TIER1_MAX_BYTES,
 } from '../src/services/file-transfer.js';
@@ -162,7 +163,7 @@ describe('attachFile', () => {
     const tooBig = { length: TIER1_MAX_BYTES + 1 } as unknown as Buffer;
     await expect(attachFile(client, fakeAudit(), {
       bytes: tooBig, name: 'big.zip', res_model: 'm', res_id: 1, justification: 'x',
-    })).rejects.toThrow('Google Drive');
+    })).rejects.toThrow('not yet supported');
     expect(client.executeKw).not.toHaveBeenCalled();
   });
 });
@@ -212,12 +213,30 @@ describe('deniedPathReason', () => {
     expect(deniedPathReason('/home/u/.ssh/id_ed25519', '/home/u')).toContain('~/.ssh');
     expect(deniedPathReason('/home/u/.config/gcloud/creds.json', '/home/u')).toContain('~/.config');
     expect(deniedPathReason('/proc/self/environ', '/home/u')).toContain('/proc');
+    expect(deniedPathReason('/private/etc/master.passwd', '/Users/u')).toContain('/private/etc');
   });
 
   it('allows ordinary files, including hidden folders deeper in a project', () => {
     expect(deniedPathReason('/home/u/org/customers/lapwing/report.pdf', '/home/u')).toBeNull();
     expect(deniedPathReason('/home/u/projects/x/.claude/worktrees/y/report.pdf', '/home/u')).toBeNull();
     expect(deniedPathReason('/tmp/report.pdf', '/home/u')).toBeNull();
+  });
+});
+
+describe('verifyAttachmentDatas', () => {
+  const sent = Buffer.alloc(3000, 7).toString('base64');
+  const client = (file_size: number, mimetype: string) => ({ executeKw: vi.fn().mockResolvedValue([{ file_size, mimetype }]) }) as any;
+
+  it('accepts an image Odoo shrank, as its own UI would', async () => {
+    await expect(verifyAttachmentDatas(client(1200, 'image/png'), 1, sent)).resolves.toBeUndefined();
+  });
+
+  it('refuses a changed size on anything but an image', async () => {
+    await expect(verifyAttachmentDatas(client(1200, 'application/pdf'), 1, sent)).rejects.toThrow('did not arrive intact');
+  });
+
+  it('refuses an empty stored image', async () => {
+    await expect(verifyAttachmentDatas(client(0, 'image/png'), 1, sent)).rejects.toThrow('did not arrive intact');
   });
 });
 

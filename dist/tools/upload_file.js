@@ -20,8 +20,8 @@ export const UploadFileSchema = z.object({
     with_company: withCompanyParam,
     instance_alias: z.string().optional().describe('Optional alias of the Odoo instance to use.'),
 });
-/** Home folders that hold secrets or tool configuration (ruling 4, docs/file-transfer-design.md §6). */
-const DENIED_SYSTEM_ROOTS = ['/proc', '/sys', '/dev', '/etc'];
+/** System folders refused as upload sources. /private/etc is macOS's real path for /etc. */
+const DENIED_SYSTEM_ROOTS = ['/proc', '/sys', '/dev', '/etc', '/private/etc'];
 /**
  * Refuses paths that must never become an Odoo attachment: any dot-folder
  * directly under the home directory (~/.ssh, ~/.gnupg, ~/.config, ...) and the
@@ -54,7 +54,11 @@ async function readLocalFile(sourcePath) {
     catch {
         throw new Error(`File not found: ${sourcePath}`);
     }
-    const reason = deniedPathReason(real);
+    // Check against the home directory both as named and as resolved, so a
+    // symlinked home cannot route around the dot-folder rule.
+    const home = homedir();
+    const realHome = await realpath(home).catch(() => home);
+    const reason = deniedPathReason(real, home) ?? deniedPathReason(real, realHome);
     if (reason)
         throw new Error(`Refused: ${reason}.`);
     const info = await stat(real);
@@ -62,8 +66,8 @@ async function readLocalFile(sourcePath) {
         throw new Error(`Not a regular file: ${sourcePath}`);
     if (info.size > TIER1_MAX_BYTES) {
         throw new Error(`'${basename(sourcePath)}' is ${formatBytes(info.size)}, over the ${formatBytes(TIER1_MAX_BYTES)} limit for an Odoo ` +
-            `attachment (Act refuses larger requests). Files this size go through the Act connector, which stores them in ` +
-            `Google Drive and links them to the record.`);
+            `attachment (Act refuses larger requests). Larger files are not yet supported by these tools: ask the user to ` +
+            `attach it in Odoo, or to share it from Google Drive.`);
     }
     return readFile(real);
 }

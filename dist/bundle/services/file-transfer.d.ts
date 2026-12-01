@@ -32,7 +32,13 @@ export declare function decodeStrictBase64(value: string, label: string): Buffer
 export declare function validateBinaryValue(model: string, field: string, value: unknown): void;
 /**
  * Reads back an attachment's stored size and checks it against the base64 that
- * was written. Throws on a mismatch; the caller decides whether to delete.
+ * was written, for create_record/write_record. Throws when the file did not
+ * arrive intact; the caller decides whether to delete.
+ *
+ * Images are the exception: these tools send no image_no_postprocess context,
+ * so Odoo may legitimately shrink an image over 1920 px, exactly as it does for
+ * an upload through its own UI. A changed size on an image/* attachment is
+ * therefore accepted. Zero bytes stored is always a failure.
  */
 export declare function verifyAttachmentDatas(client: OdooClient, id: number, base64: string): Promise<void>;
 export interface AttachFileInput {
