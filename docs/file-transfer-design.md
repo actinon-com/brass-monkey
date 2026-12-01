@@ -1,6 +1,6 @@
 # File transfer into and out of Act — change design
 
-Status: **Approved — rulings recorded in section 6** · 1 Dec 2026 · Tier 1 ceiling pending the Act test (section 3.6) · Fixes [actinon-com/brass-monkey#93](https://github.com/actinon-com/brass-monkey/issues/93)
+Status: **Approved — rulings recorded in section 6** · 1 Dec 2026 · Tier 1 limit 50 MB, measured 2 Dec 2026 (section 3.6) · Fixes [actinon-com/brass-monkey#93](https://github.com/actinon-com/brass-monkey/issues/93)
 
 Covers both servers at once: **brass-monkey** (local, runs on the user's machine) and
 **snow-monkey** (the cloud "Act" connector, which runs brass-monkey's code on Cloud Run).
@@ -88,7 +88,7 @@ cannot work.
 
 | Source | brass-monkey | snow-monkey | Size |
 |---|---|---|---|
-| `source_path` — absolute path on the server's machine | **Yes** (primary) | Not offered | Tier 1 only (≈ 90 MB); larger files are refused with a pointer to the Act connector |
+| `source_path` — absolute path on the server's machine | **Yes** (primary) | Not offered | Tier 1 only (≤ 50 MB); larger files are refused with a pointer to the Act connector |
 | staged — metadata first, bytes by HTTPS PUT, then `requestState` | Not needed | **Yes** (primary) | Any size: tier 1 into Act, tier 2 to Drive (3.6) |
 | `content_base64` — file written into the call | Yes | Yes | ≤ 50 KB, enforced |
 
@@ -151,15 +151,15 @@ unchanged apart from a size/checksum check after writing.
 ### 3.6 Large files — two tiers (ruled 1 Dec 2026)
 
 SolidWorks assemblies and project zips often run to hundreds of MB. Odoo takes a file as base64
-text in one request, a third bigger than the file, and refuses requests over 128 MB by default.
-So a file over roughly 90 MB cannot become an ordinary Act attachment, however the bytes reach
-the server.
+text in one request, a third bigger than the file, and Act's hosting refuses requests somewhere
+between 80 and 107 MB (measured below). So a file over roughly 60–80 MB cannot become an ordinary
+Act attachment, however the bytes reach the server.
 
 The agent calls `upload_file` the same way for every size. The server picks the tier:
 
 | Tier | Size | Where the file goes | What Act shows |
 |---|---|---|---|
-| 1 | up to the tested ceiling (≈ 90 MB) | Into Act, as an `ir.attachment` | The file itself, in attachments and chatter |
+| 1 | up to **50 MB** | Into Act, as an `ir.attachment` | The file itself, in attachments and chatter |
 | 2 | above it | Shared Drive "Act large files", written by snow-monkey's Google service account | An `ir.attachment` of type `url` on the same record, opening the file in Drive |
 
 Both tiers verify (tier 2 against Drive's `sha256Checksum` and `size`), carry the justification,
@@ -169,11 +169,25 @@ Zip files need nothing special; size alone decides the tier.
 **Tier 2 is snow-monkey only.** brass-monkey has no Google credentials; for a file over the tier 1
 ceiling it refuses and names the Act connector, which Claude Code can use to upload any size.
 
-**The tier 1 ceiling is measured, not assumed.** Act runs on Odoo.sh, which may set its own
-limit below Odoo's 128 MB. `working/upload-limit-test.mjs` creates unlinked test attachments of
-rising size, verifies them and deletes them, stopping at the first refusal. The ceiling is set
-a safe margin below the largest size accepted. Odoo.sh also bills storage, so a lower ceiling may
-be chosen deliberately.
+**The tier 1 limit is measured, not assumed.** `working/upload-limit-test.mjs` (gitignored)
+created unlinked test attachments of random data over XML-RPC, verified size and SHA-1, and
+deleted each. Run on Act, 2 Dec 2026:
+
+| File size | Request (base64) | Result | Time |
+|---|---|---|---|
+| 1 MB | 1.3 MB | Accepted, verified | 1.0 s |
+| 20 MB | 27 MB | Accepted, verified | 9.6 s |
+| 40 MB | 53 MB | Accepted, verified | 18.0 s |
+| 60 MB | 80 MB | Accepted, verified | 24.0 s |
+| 80 MB | 107 MB | **Refused in 0.7 s** ("socket hang up") | — |
+
+The instant refusal means Act's hosting (Odoo.sh) turns the request away at the door on size,
+somewhere between 80 and 107 MB of request — below Odoo's own 128 MB default. All four test
+attachments were deleted; none remain.
+
+**Decided: tier 1 limit 50 MB.** That leaves a clear margin below the largest size accepted
+(60 MB), in case Odoo.sh tightens its limit. It also keeps each upload under about 25 s, well
+inside claude.ai's 240 s tool timeout. Anything larger goes to tier 2.
 
 ## 4. Tool-chain cross-check — everything that has to change
 
@@ -209,7 +223,7 @@ be chosen deliberately.
 | 3 | `src/mcp/registry.ts` | Register `upload_file` with `access: 'write'` (policy engine and `odoo:write` scope then gate it); drop the schemas deep-import once upstream exports it; fix the stale doc comment that still lists `download_file` as not exposed |
 | 3a | `src/app.ts` | `PUT /uploads/<id>/<part>` route (option A), outside the 4 MB JSON parser, streaming each part to the bucket |
 | 3b | `src/services/drive-store.ts` | **New.** Tier 2: resumable upload from the bucket to the shared Drive, checksum check, link attachment in Act |
-| 3c | Cloud Run service config | Memory raised for tier 1 (base64 of a 90 MB file is held in memory while sent to Odoo) |
+| 3c | Cloud Run service config | Memory raised for tier 1 (base64 of a 50 MB file is held in memory while sent to Odoo) |
 | 4 | `src/mcp/download-inline.ts` | Phase 3: signed GET URL above the inline limit |
 | 5 | `src/mcp/transport.ts` | Phase 4 only: advertise `io.modelcontextprotocol/files` and the `x-mcp-file` schema marker; needs MCP revision 2026-07-28 support in the SDK |
 | 6 | Infrastructure (`tools/setup-cicd.sh` or a new script) | Private GCS bucket, 24 h lifecycle delete, `uploads.` subdomain mapped to the service; shared Drive "Act large files" with the service account as a content manager |
@@ -247,7 +261,7 @@ be chosen deliberately.
    commands (Claude Code).
 2. **claude.ai sandbox network — allow our upload host.** The claude.ai admin allows
    `uploads.act-mcp.services.actinon.com` and nothing else, so chat agents can upload to Act.
-3. **Size — two tiers, no flat cap.** Tier 1 into Act up to the tested ceiling (≈ 90 MB);
+3. **Size — two tiers, no flat cap.** Tier 1 into Act up to 50 MB (set from the 2 Dec test);
    tier 2 to Google Drive with a link in Act above it (section 3.6). Replaces the 25 MB proposal,
    which did not cover SolidWorks drawings or large zips.
 4. **Local path safeguard — deny-list.** brass-monkey refuses `source_path` under `~/.ssh`,
