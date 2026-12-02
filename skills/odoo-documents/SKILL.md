@@ -20,7 +20,7 @@ Understand the distinction between the two layers of file management:
 - **Distribute it:** add `post_message` to post the file on the chatter. `post_as: 'note'` (default) stays internal; `post_as: 'message'` notifies the record's followers, which may include customers — use it only when the user wants the file sent.
 - **Limits:** up to 50 MB (Act refuses larger requests). Files over 50 MB are not yet supported by the tools: ask the user to attach the file in Odoo, or to share it from Google Drive. Tiny files (≤ 50 KB) may be passed as `content_base64` with a `name` when no local path exists.
 - **Proof:** the result gives `attachment_id`, `size_bytes` and `checksum`. Odoo's stored copy is checked against what was sent; a mismatch is deleted and reported, so a returned result means the file landed intact. If `message_error` is present, the file is attached but the chatter post failed — say so.
-- **Hidden folders** in the home directory (`~/.ssh`, `~/.config`, ...) and `/proc`, `/sys`, `/dev`, `/etc` are refused.
+- **Hidden folders** in the home directory (`~/.ssh`, `~/.config`, ...), `~/Library` (macOS) and `~/AppData` (Windows), and `/proc`, `/sys`, `/dev`, `/etc` are refused. Cloud-drive folders inside `~/Library` (`CloudStorage`, `Mobile Documents`) are allowed.
 
 ### 3. Workspace & Folder Organization
 - **Hierarchy:** Managed via `folder_id` (pointing to another `documents.document` in Odoo 18+).

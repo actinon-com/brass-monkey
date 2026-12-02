@@ -2,7 +2,7 @@ import { describe, it, expect, vi, beforeEach, afterAll } from 'vitest';
 import { createHash } from 'crypto';
 import { mkdtempSync, writeFileSync, rmSync } from 'fs';
 import { tmpdir } from 'os';
-import { join } from 'path';
+import path, { join } from 'path';
 import {
   attachFile,
   decodeStrictBase64,
@@ -220,6 +220,21 @@ describe('deniedPathReason', () => {
     expect(deniedPathReason('/home/u/org/customers/lapwing/report.pdf', '/home/u')).toBeNull();
     expect(deniedPathReason('/home/u/projects/x/.claude/worktrees/y/report.pdf', '/home/u')).toBeNull();
     expect(deniedPathReason('/tmp/report.pdf', '/home/u')).toBeNull();
+  });
+
+  it('refuses ~/Library on macOS but keeps cloud-drive folders open', () => {
+    expect(deniedPathReason('/Users/u/Library/Keychains/login.keychain-db', '/Users/u')).toContain('~/Library');
+    expect(deniedPathReason('/Users/u/Library/Application Support/Google/Chrome/Default/Cookies', '/Users/u')).toContain('~/Library');
+    expect(deniedPathReason('/Users/u/Library/CloudStorage/GoogleDrive-u@x.com/Shared drives/a.SLDPRT', '/Users/u')).toBeNull();
+    expect(deniedPathReason('/Users/u/Library/Mobile Documents/com~apple~CloudDocs/a.pdf', '/Users/u')).toBeNull();
+  });
+
+  it('refuses ~/AppData on Windows, in any case', () => {
+    const w = path.win32;
+    expect(deniedPathReason('C:\\Users\\u\\AppData\\Roaming\\gcloud\\credentials.db', 'C:\\Users\\u', w)).toContain('~/AppData');
+    expect(deniedPathReason('C:\\Users\\u\\appdata\\Local\\x.json', 'C:\\Users\\u', w)).toContain('~/appdata');
+    expect(deniedPathReason('C:\\Users\\u\\.ssh\\id_ed25519', 'C:\\Users\\u', w)).toContain('~/.ssh');
+    expect(deniedPathReason('C:\\Users\\u\\OneDrive\\Drawings\\a.SLDASM', 'C:\\Users\\u', w)).toBeNull();
   });
 });
 
