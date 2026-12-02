@@ -33384,22 +33384,44 @@ const UploadFileSchema = object({
 /** System folders refused as upload sources. /private/etc is macOS's real path for /etc. */
 const DENIED_SYSTEM_ROOTS = ['/proc', '/sys', '/dev', '/etc', '/private/etc'];
 /**
- * Refuses paths that must never become an Odoo attachment: any dot-folder
- * directly under the home directory (~/.ssh, ~/.gnupg, ~/.config, ...) and the
- * system folders above. Checked on the real path, so a symlink cannot route
- * around it.
+ * Home folders that hold application settings and saved logins without being
+ * dot-folders: ~/Library on macOS, ~/AppData on Windows. Compared
+ * case-insensitively, since both file systems usually are.
  */
-function deniedPathReason(realPath, home = (0,external_os_namespaceObject.homedir)()) {
+const DENIED_HOME_FOLDERS = ['library', 'appdata'];
+/**
+ * Cloud-drive folders inside ~/Library on macOS. Google Drive, OneDrive and
+ * Dropbox sync into ~/Library/CloudStorage, iCloud Drive into
+ * ~/Library/Mobile Documents. These hold the user's own documents (drawings
+ * among them), so they stay uploadable.
+ */
+const ALLOWED_LIBRARY_SUBFOLDERS = ['cloudstorage', 'mobile documents'];
+/**
+ * Refuses paths that must never become an Odoo attachment: any dot-folder
+ * directly under the home directory (~/.ssh, ~/.gnupg, ~/.config, ...),
+ * ~/Library (macOS) and ~/AppData (Windows) apart from cloud-drive folders, and
+ * the system folders above. Checked on the real path, so a symlink cannot route
+ * around it.
+ *
+ * `paths` is the path module to use; tests pass path.win32 to check Windows.
+ */
+function deniedPathReason(realPath, home = (0,external_os_namespaceObject.homedir)(), paths = (external_path_default())) {
     for (const root of DENIED_SYSTEM_ROOTS) {
         if (realPath === root || realPath.startsWith(root + external_path_namespaceObject.sep)) {
             return `files under ${root} cannot be uploaded`;
         }
     }
-    const rel = (0,external_path_namespaceObject.relative)(home, realPath);
-    if (rel && !rel.startsWith('..') && !(0,external_path_namespaceObject.isAbsolute)(rel)) {
-        const first = rel.split(external_path_namespaceObject.sep)[0];
+    const rel = paths.relative(home, realPath);
+    if (rel && !rel.startsWith('..') && !paths.isAbsolute(rel)) {
+        const [first, second = ''] = rel.split(paths.sep);
         if (first.startsWith('.')) {
             return `files in ~/${first} cannot be uploaded (hidden folders in the home directory hold keys and configuration)`;
+        }
+        const lower = first.toLowerCase();
+        if (DENIED_HOME_FOLDERS.includes(lower)) {
+            if (lower === 'library' && ALLOWED_LIBRARY_SUBFOLDERS.includes(second.toLowerCase()))
+                return null;
+            return `files in ~/${first} cannot be uploaded (it holds application settings and saved logins)`;
         }
     }
     return null;
@@ -33885,7 +33907,7 @@ async function getAuditLog(manager, input) {
 
 const mcp_server_dirname = external_path_default().dirname((0,external_url_.fileURLToPath)(import.meta.url));
 // Read package.json for metadata
-let mcp_server_version = "2.3.0";
+let mcp_server_version = "2.3.1";
 try {
     // Try both possible locations (source vs bundled)
     const pkgPaths = [

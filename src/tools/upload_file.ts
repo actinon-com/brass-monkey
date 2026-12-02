@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import { readFile, realpath, stat } from 'fs/promises';
-import { basename, isAbsolute, relative, sep } from 'path';
+import path, { basename, isAbsolute, sep } from 'path';
 import { homedir } from 'os';
 import { InstanceManager } from '../services/instance-manager.js';
 import { withCompanyParam, scopeClient } from '../services/company-scope.js';
@@ -35,22 +35,49 @@ export type UploadFileInput = z.infer<typeof UploadFileSchema>;
 const DENIED_SYSTEM_ROOTS = ['/proc', '/sys', '/dev', '/etc', '/private/etc'];
 
 /**
- * Refuses paths that must never become an Odoo attachment: any dot-folder
- * directly under the home directory (~/.ssh, ~/.gnupg, ~/.config, ...) and the
- * system folders above. Checked on the real path, so a symlink cannot route
- * around it.
+ * Home folders that hold application settings and saved logins without being
+ * dot-folders: ~/Library on macOS, ~/AppData on Windows. Compared
+ * case-insensitively, since both file systems usually are.
  */
-export function deniedPathReason(realPath: string, home: string = homedir()): string | null {
+const DENIED_HOME_FOLDERS = ['library', 'appdata'];
+
+/**
+ * Cloud-drive folders inside ~/Library on macOS. Google Drive, OneDrive and
+ * Dropbox sync into ~/Library/CloudStorage, iCloud Drive into
+ * ~/Library/Mobile Documents. These hold the user's own documents (drawings
+ * among them), so they stay uploadable.
+ */
+const ALLOWED_LIBRARY_SUBFOLDERS = ['cloudstorage', 'mobile documents'];
+
+/**
+ * Refuses paths that must never become an Odoo attachment: any dot-folder
+ * directly under the home directory (~/.ssh, ~/.gnupg, ~/.config, ...),
+ * ~/Library (macOS) and ~/AppData (Windows) apart from cloud-drive folders, and
+ * the system folders above. Checked on the real path, so a symlink cannot route
+ * around it.
+ *
+ * `paths` is the path module to use; tests pass path.win32 to check Windows.
+ */
+export function deniedPathReason(
+  realPath: string,
+  home: string = homedir(),
+  paths: Pick<typeof path, 'relative' | 'isAbsolute' | 'sep'> = path,
+): string | null {
   for (const root of DENIED_SYSTEM_ROOTS) {
     if (realPath === root || realPath.startsWith(root + sep)) {
       return `files under ${root} cannot be uploaded`;
     }
   }
-  const rel = relative(home, realPath);
-  if (rel && !rel.startsWith('..') && !isAbsolute(rel)) {
-    const first = rel.split(sep)[0];
+  const rel = paths.relative(home, realPath);
+  if (rel && !rel.startsWith('..') && !paths.isAbsolute(rel)) {
+    const [first, second = ''] = rel.split(paths.sep);
     if (first.startsWith('.')) {
       return `files in ~/${first} cannot be uploaded (hidden folders in the home directory hold keys and configuration)`;
+    }
+    const lower = first.toLowerCase();
+    if (DENIED_HOME_FOLDERS.includes(lower)) {
+      if (lower === 'library' && ALLOWED_LIBRARY_SUBFOLDERS.includes(second.toLowerCase())) return null;
+      return `files in ~/${first} cannot be uploaded (it holds application settings and saved logins)`;
     }
   }
   return null;

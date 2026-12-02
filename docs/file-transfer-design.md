@@ -266,7 +266,9 @@ inside claude.ai's 240 s tool timeout. Anything larger goes to tier 2.
    which did not cover SolidWorks drawings or large zips.
 4. **Local path safeguard — deny-list.** brass-monkey refuses `source_path` under `~/.ssh`,
    `~/.gnupg`, `~/.config` and other dot-folders. No per-upload prompt, so unattended
-   workflows keep working.
+   workflows keep working. **Widened 2 Dec 2026 (2.3.1):** `~/Library` (macOS) and `~/AppData`
+   (Windows) are refused too, except `~/Library/CloudStorage` and `~/Library/Mobile Documents`,
+   where Google Drive, OneDrive, Dropbox and iCloud Drive keep the user's own files.
 
 Default adopted without a separate ruling: anyone holding `odoo:write` may upload, with Odoo's
 own record rules deciding whether they can attach to that record; a group deny list can withhold

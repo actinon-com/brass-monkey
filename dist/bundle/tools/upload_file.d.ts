@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import path from 'path';
 import { InstanceManager } from '../services/instance-manager.js';
 /**
  * Zod schema for upload_file tool input.
@@ -22,11 +23,14 @@ export declare const UploadFileSchema: z.ZodObject<{
 export type UploadFileInput = z.infer<typeof UploadFileSchema>;
 /**
  * Refuses paths that must never become an Odoo attachment: any dot-folder
- * directly under the home directory (~/.ssh, ~/.gnupg, ~/.config, ...) and the
- * system folders above. Checked on the real path, so a symlink cannot route
+ * directly under the home directory (~/.ssh, ~/.gnupg, ~/.config, ...),
+ * ~/Library (macOS) and ~/AppData (Windows) apart from cloud-drive folders, and
+ * the system folders above. Checked on the real path, so a symlink cannot route
  * around it.
+ *
+ * `paths` is the path module to use; tests pass path.win32 to check Windows.
  */
-export declare function deniedPathReason(realPath: string, home?: string): string | null;
+export declare function deniedPathReason(realPath: string, home?: string, paths?: Pick<typeof path, 'relative' | 'isAbsolute' | 'sep'>): string | null;
 /**
  * Tool to attach a file to an Odoo record, verified end to end.
  * @param manager The InstanceManager instance.
