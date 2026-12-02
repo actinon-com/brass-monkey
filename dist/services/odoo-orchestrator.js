@@ -1,3 +1,4 @@
+import { validateBinaryValue } from './file-transfer.js';
 /**
  * Orchestrator service to handle complex Odoo business logic server-side.
  * Replicates the "Forgiving Format" and "Middleware Manager" philosophy of brass-compass.
@@ -198,6 +199,10 @@ export class OdooOrchestrator {
             const field = fieldMap[fname];
             if (!field)
                 continue;
+            // 0. Binary content must be real base64, never a file reference (issue #93)
+            if (field.ttype === 'binary') {
+                validateBinaryValue(model, fname, val);
+            }
             // 1. Many2one Name Resolution
             if (field.ttype === 'many2one' && typeof val === 'string') {
                 const matches = await this.client.executeKw(field.relation, 'name_search', [], { name: val, limit: 2 });

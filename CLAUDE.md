@@ -79,6 +79,8 @@ guidance; fix the guidance before hard-coding restrictions.
 ## Architecture
 - `src/tools/` — Odoo-bridge tools (RPC wrappers, metadata discovery).
 - `src/services/` — connectivity, auth, caching, orchestration, auditing.
+  `file-transfer.ts` is the shared attach-and-verify core every upload route uses
+  (brass-monkey and snow-monkey); see `docs/file-transfer-design.md`.
 - `src/schemas/` — Zod schemas.
 - `skills/` — 23 domain skills. **These already use Anthropic Agent Skills
   format** (`SKILL.md` with `name`/`description` frontmatter + `resources/`).

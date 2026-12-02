@@ -1,0 +1,36 @@
+import { z } from 'zod';
+import { InstanceManager } from '../services/instance-manager.js';
+/**
+ * Zod schema for upload_file tool input.
+ */
+export declare const UploadFileSchema: z.ZodObject<{
+    res_model: z.ZodString;
+    res_id: z.ZodCoercedNumber<unknown>;
+    source_path: z.ZodOptional<z.ZodString>;
+    content_base64: z.ZodOptional<z.ZodString>;
+    name: z.ZodOptional<z.ZodString>;
+    mimetype: z.ZodOptional<z.ZodString>;
+    post_message: z.ZodOptional<z.ZodString>;
+    post_as: z.ZodDefault<z.ZodOptional<z.ZodEnum<{
+        message: "message";
+        note: "note";
+    }>>>;
+    justification: z.ZodString;
+    with_company: z.ZodOptional<z.ZodCoercedNumber<unknown>>;
+    instance_alias: z.ZodOptional<z.ZodString>;
+}, z.core.$strip>;
+export type UploadFileInput = z.infer<typeof UploadFileSchema>;
+/**
+ * Refuses paths that must never become an Odoo attachment: any dot-folder
+ * directly under the home directory (~/.ssh, ~/.gnupg, ~/.config, ...) and the
+ * system folders above. Checked on the real path, so a symlink cannot route
+ * around it.
+ */
+export declare function deniedPathReason(realPath: string, home?: string): string | null;
+/**
+ * Tool to attach a file to an Odoo record, verified end to end.
+ * @param manager The InstanceManager instance.
+ * @param input The UploadFileInput parameters.
+ * @returns What Odoo stored: attachment ID, size, checksum, and the chatter message if posted.
+ */
+export declare function uploadFile(manager: InstanceManager, input: UploadFileInput): Promise<import("../services/file-transfer.js").AttachFileResult>;

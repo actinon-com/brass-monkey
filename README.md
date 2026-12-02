@@ -212,6 +212,7 @@ Each surface upgrades independently, all to the same server version:
 | **Reports** | `list_reports` | List all available PDF reports (Invoices, Quotations, Packing Slips) for a model. |
 | | `download_report` | Generate and retrieve PDF report data. |
 | | `download_file` | Download any file or attachment from an Odoo database to the local workspace. |
+| | `upload_file` | Attach a local file (up to 50 MB) to an Odoo record, verified against what Odoo stored; optionally post it to the chatter. |
 | **Workspace** | `setup_instance` | Add and authenticate new Odoo environments. |
 | | `list_instances` | List all configured environments. |
 | | `switch_instance` | Change the active environment. |

@@ -2,6 +2,7 @@ import { z } from 'zod';
 import { OdooOrchestrator } from '../services/odoo-orchestrator.js';
 import { withCompanyParam, scopeClient, companyDependentNote } from '../services/company-scope.js';
 import { getModelMetadata } from '../services/metadata-resolver.js';
+import { verifyAttachmentDatas } from '../services/file-transfer.js';
 /**
  * Zod schema for write_record tool input.
  * Includes pre-processing to handle numeric strings and JSON-serialized values.
@@ -71,6 +72,11 @@ export async function writeRecord(manager, input) {
     // 4. Execute the orchestrated write
     const { id: resultId, languagesWritten, skipped } = await orchestrator.applyBroadcastWrite(model, id, resolvedValues, transFieldNames);
     const success = !!resultId;
+    // An attachment must hold what was sent (issue #93). The write cannot be undone
+    // here, so report it loudly rather than let a damaged file pass as success.
+    if (success && model === 'ir.attachment' && typeof resolvedValues.datas === 'string') {
+        await verifyAttachmentDatas(client, id, resolvedValues.datas);
+    }
     // 5. Audit and store reversibility context
     if (success) {
         await audit.logLocalAction('write', model, id, { before, after: resolvedValues }, justification);

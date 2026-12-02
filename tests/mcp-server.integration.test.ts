@@ -88,6 +88,12 @@ describe('MCP Server Integration', () => {
     expect(setupTool).toBeDefined();
     expect(setupTool.inputSchema.properties.alias.type).toBe('string');
 
+    // upload_file is advertised with its static schema (issue #93)
+    const uploadTool = tools.find((t: any) => t.name === 'upload_file');
+    expect(uploadTool, 'upload_file missing from tools/list').toBeDefined();
+    expect(uploadTool.inputSchema.required).toEqual(['res_model', 'res_id', 'justification']);
+    expect(uploadTool.inputSchema.properties.source_path.type).toBe('string');
+
     // Irreversible/unbounded tools must advertise requiresUserInteraction, which
     // forces Claude Code to prompt a human even in auto and bypassPermissions
     // modes. Without it, execute_action's acknowledge_unsafe gate can be

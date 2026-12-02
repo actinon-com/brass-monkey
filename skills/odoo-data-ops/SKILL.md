@@ -112,4 +112,5 @@ To prevent severe token/API overhead and extreme latency, you must adhere to the
 | **Calculate sum, count, average, or groups** | `aggregate_records` | **CRITICAL FAILURE:** Querying large pages with `search_records` (e.g., `limit >= 100`) and computing metrics locally. Always delegate calculations to the Odoo database via server-side SQL grouping. |
 | **Audit recent actions or changes** | `get_audit_log` | Iteratively parsing records or the `ir.logging` model manually. |
 | **Fetch specific attachments/binaries** | `download_file` | Attempting to pull large binary buffers through general database queries. |
+| **Attach a file to a record** | `upload_file` (with `source_path`) | **CRITICAL FAILURE:** Writing file content, a `sha256:` reference or a path into `create_record` on `ir.attachment`. It is refused; large content cannot fit in a call. |
 
