@@ -105,10 +105,11 @@ callers:
 | 4. Finish | Agent repeats the call with `requestState` | Claude repeats the call |
 
 On step 4 snow-monkey fetches the staged bytes, checks size and SHA-256 against step 1, and
-hands them to the shared core. `requestState` is signed and bound to the user, the file and 15
-minutes, so it needs no database record. The staged copy is claimed (deleted) **before** the
-attachment is created, so a retried step 4 cannot attach the file twice. A bucket rule deletes
-anything left after 24 h.
+hands them to the shared core. `requestState` is signed and bound to the user, the file and 60
+minutes, so it needs no database record. The upload is claimed **before** the attachment is
+created (a create-only marker that then records the outcome), so a retried step 4 cannot attach
+the file twice and is told truthfully what happened last time. A bucket rule deletes anything
+left after 24 h.
 
 **The PUT URL is on a host Actinon owns** — e.g. `uploads.act-mcp.services.actinon.com` — not
 a raw `storage.googleapis.com` signed URL. Two reasons: Anthropic refuses "shared CDN hosts"
@@ -117,11 +118,26 @@ every GCS bucket in the world to it. Two ways to build it:
 
 | Option | How | Trade-off |
 |---|---|---|
-| A. Route on snow-monkey | `PUT /uploads/<id>/<part>` streams each part into a private bucket | Simple; bytes pass through Cloud Run, so files go in parts of ≤ 30 MB (Cloud Run's 32 MiB request limit), joined in the bucket |
+| A. Route on snow-monkey | `PUT /uploads/<id>/<part>` streams each part into a private bucket | Simple; bytes pass through Cloud Run, so files go in 10 MB parts (each PUT must finish inside the service's 120 s timeout; the request limit is 32 MiB), joined at the finishing call |
 | B. Load balancer in front of the bucket | Signed URL on our own domain | Bytes never touch Cloud Run; a load balancer costs about US$18/month |
 
 Decided: **A**, with parts. The `upload_required` answer lists one PUT URL per part, so the agent
 runs one `curl` per part; the client-driven flow (phase 4) does the same automatically.
+
+**As built** (snow-monkey 1.2.0 and 1.2.1, 2–3 Dec 2026; its `dev/DECISIONS.md` has the detail):
+
+- **10 MB parts, not 30 MB.** A part must arrive within the 120 s request timeout: 10 MB needs
+  an uplink of about 1 Mbit/s, 30 MB about 2 Mbit/s. A 50 MB file is five parts.
+- **60 minutes, not 15.** The window includes the time a person takes to approve each tool call
+  in the Claude apps. In the live test the finishing calls arrived 43 and 66 minutes after the
+  start, and 15 minutes refused uploads that had done nothing wrong.
+- **Refusals say why**: an expiry gives its start and deadline; an altered or wrong-kind token
+  says so.
+- **Live result, 3 Dec 2026:** a 303 KB file uploaded through the staged route was attached to
+  an Odoo record, with its size and checksum verified.
+- **New tools reach Claude late.** `upload_file` appeared in Claude sessions about two hours after
+  the deploy, though the server sent it on every fetch. Allow for this before debugging
+  permissions.
 
 **Who can do step 3 today:** an agent with a shell and open network. That means Claude Code, and
 claude.ai's sandbox only if the admin allows the upload host (section 7). The client-driven
@@ -248,8 +264,8 @@ inside claude.ai's 240 s tool timeout. Anything larger goes to tier 2.
 
 | Phase | Repo | Delivers | Can ship alone? |
 |---|---|---|---|
-| 1 | brass-monkey 2.3.0 | Shared core, `upload_file` (path + inline), silent-failure guard, skills | **Yes** — fixes Claude Code / Desktop immediately; snow-monkey gets the guard via the pin |
-| 2 | snow-monkey | Bucket, upload route with parts, staged `upload_file`, tier 1 | After phase 1 is released |
+| 1 | brass-monkey 2.3.0 | Shared core, `upload_file` (path + inline), silent-failure guard, skills | **Yes** — fixes Claude Code / Desktop immediately; snow-monkey gets the guard via the pin. **Done**: 2.3.0, plus 2.3.1 (`~/Library`, AppData refused) |
+| 2 | snow-monkey | Bucket, upload route with parts, staged `upload_file`, tier 1 | After phase 1 is released. **Done**: snow-monkey 1.2.0, 1.2.1; live 3 Dec 2026 |
 | 2b | snow-monkey | Tier 2: shared Drive and link attachments | After phase 2 |
 | 3 | snow-monkey | Large downloads by signed URL | Independent of phase 2's tools, needs its bucket |
 | 4 | snow-monkey | Claude sends files itself (extension) | **Deferred** — see ruling 1 |
